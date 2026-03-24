@@ -22,7 +22,14 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from agent import TOOL_SEARCH_DEF, AgentResult, DeferredAgent, FullAgent, estimate_tokens
+from agent import (
+    TOOL_SEARCH_DEF,
+    AgentResult,
+    DeferredAgent,
+    FullAgent,
+    NativeToolSearchAgent,
+    estimate_tokens,
+)
 from catalog import ALL_TOOLS, DEFERRED_TOOLS, DOMAIN_TOOL_MAP, HOT_TOOLS
 from search import BM25ToolSearch
 
@@ -328,11 +335,14 @@ def _print_result(label: str, style: str, result: AgentResult) -> None:
     if result.search_calls:
         console.print(f"    Search calls:   {len(result.search_calls)}")
         for sc in result.search_calls:
-            newly = sc["newly_loaded"]
-            console.print(
-                f"      query={sc['query']!r} -> {sc['found']}"
-                + (f"  [+{len(newly)} new]" if newly else "  [already loaded]")
-            )
+            if sc.get("server_managed"):
+                console.print(f"      query={sc['query']!r}  [dim][server-managed BM25][/dim]")
+            else:
+                newly = sc["newly_loaded"]
+                console.print(
+                    f"      query={sc['query']!r} -> {sc['found']}"
+                    + (f"  [+{len(newly)} new]" if newly else "  [already loaded]")
+                )
     console.print(f"    Tools called:   {result.tools_called}")
     if result.final_text:
         preview = result.final_text[:300].replace("\n", " ")
@@ -342,59 +352,105 @@ def _print_result(label: str, style: str, result: AgentResult) -> None:
 
 def run_live_demo() -> None:
     console.print()
-    console.print(Panel("[bold yellow]LIVE DEMO  实时 API 对比[/bold yellow]", expand=False))
+    console.print(Panel(
+        "[bold yellow]LIVE DEMO  实时 API 三方对比[/bold yellow]\n"
+        "[dim]Full registration  vs  Client-side BM25  vs  Anthropic native tool_search[/dim]",
+        expand=False,
+    ))
     console.print(f"  [bold]Query:[/bold] {DEMO_QUERY}\n")
 
-    full_result = deferred_result = None
+    full_result = deferred_result = native_result = None
 
     # ── FullAgent ──────────────────────────────────────────────────────────────
-    console.print("[bold]Running FullAgent (全量注册)...[/bold]")
+    console.print("[bold]① FullAgent  全量注册[/bold]")
     try:
         full_result = FullAgent().run(DEMO_QUERY)
-        _print_result("FullAgent results", "red", full_result)
+        _print_result("FullAgent", "red", full_result)
     except Exception as exc:
-        console.print(f"  [red]FullAgent error: {exc}[/red]\n")
+        console.print(f"  [red]error: {exc}[/red]\n")
 
-    # ── DeferredAgent ──────────────────────────────────────────────────────────
-    console.print("[bold]Running DeferredAgent (延迟加载)...[/bold]")
+    # ── DeferredAgent (client-side BM25) ───────────────────────────────────────
+    console.print("[bold]② DeferredAgent  客户端 BM25[/bold]")
     try:
         deferred_result = DeferredAgent().run(DEMO_QUERY)
-        _print_result("DeferredAgent results", "green", deferred_result)
+        _print_result("DeferredAgent", "green", deferred_result)
     except Exception as exc:
-        console.print(f"  [red]DeferredAgent error: {exc}[/red]\n")
+        console.print(f"  [red]error: {exc}[/red]\n")
 
-    # ── Side-by-side comparison ────────────────────────────────────────────────
-    if full_result and deferred_result:
-        console.print("[bold]Side-by-side comparison[/bold]")
-        table = Table(box=box.SIMPLE, header_style="bold")
-        table.add_column("Metric", min_width=22)
-        table.add_column("FullAgent", justify="right", style="red", min_width=14)
-        table.add_column("DeferredAgent", justify="right", style="green", min_width=16)
-        table.add_column("Savings", justify="right", style="yellow", min_width=10)
+    # ── NativeToolSearchAgent (server-side) ────────────────────────────────────
+    console.print("[bold]③ NativeToolSearchAgent  服务端 tool_search[/bold]")
+    try:
+        native_result = NativeToolSearchAgent().run(DEMO_QUERY)
+        _print_result("NativeToolSearchAgent", "blue", native_result)
+    except Exception as exc:
+        console.print(f"  [red]error: {exc}[/red]")
+        console.print(
+            "  [dim]Note: requires Anthropic API with tool_search + defer_loading support.\n"
+            "  If unavailable, DeferredAgent (client-side BM25) is the equivalent fallback.[/dim]\n"
+        )
 
-        def savings(a: int, b: int) -> str:
-            if a == 0:
-                return "—"
-            pct = (1 - b / a) * 100
-            return f"{pct:+.1f}%"
+    # ── Three-way comparison table ─────────────────────────────────────────────
+    results = [r for r in (full_result, deferred_result, native_result) if r]
+    if len(results) < 2:
+        return
 
-        table.add_row(
-            "Input tokens",
-            f"{full_result.input_tokens:,}",
-            f"{deferred_result.input_tokens:,}",
-            savings(full_result.input_tokens, deferred_result.input_tokens),
-        )
-        table.add_row(
-            "Total tokens",
-            f"{full_result.total_tokens:,}",
-            f"{deferred_result.total_tokens:,}",
-            savings(full_result.total_tokens, deferred_result.total_tokens),
-        )
-        table.add_row("API turns", str(full_result.turns), str(deferred_result.turns), "—")
-        table.add_row(
-            "tool_search calls", "0", str(len(deferred_result.search_calls)), "—"
-        )
-        console.print(table)
+    console.print("[bold]Three-way comparison  三方对比[/bold]")
+    table = Table(box=box.SIMPLE, header_style="bold")
+    table.add_column("Metric", min_width=20)
+    table.add_column("① Full", justify="right", style="red", min_width=10)
+    table.add_column("② Deferred", justify="right", style="green", min_width=12)
+    table.add_column("③ Native", justify="right", style="blue", min_width=10)
+    table.add_column("vs ① (best)", justify="right", style="yellow", min_width=12)
+
+    def vs_full(b: int) -> str:
+        if not full_result or full_result.input_tokens == 0:
+            return "—"
+        pct = (1 - b / full_result.input_tokens) * 100
+        return f"{pct:+.1f}%"
+
+    def cell(r: AgentResult | None, attr: str) -> str:
+        if r is None:
+            return "—"
+        return f"{getattr(r, attr):,}"
+
+    table.add_row(
+        "Input tokens",
+        cell(full_result, "input_tokens"),
+        cell(deferred_result, "input_tokens"),
+        cell(native_result, "input_tokens"),
+        (
+            vs_full(min(
+                r.input_tokens for r in (deferred_result, native_result) if r
+            ))
+            if full_result else "—"
+        ),
+    )
+    table.add_row(
+        "Total tokens",
+        cell(full_result, "total_tokens"),
+        cell(deferred_result, "total_tokens"),
+        cell(native_result, "total_tokens"),
+        "—",
+    )
+    table.add_row(
+        "API turns",
+        str(full_result.turns) if full_result else "—",
+        str(deferred_result.turns) if deferred_result else "—",
+        str(native_result.turns) if native_result else "—",
+        "—",
+    )
+    table.add_row(
+        "tool_search calls",
+        "0",
+        str(len(deferred_result.search_calls)) if deferred_result else "—",
+        str(len(native_result.search_calls)) if native_result else "—",
+        "—",
+    )
+    console.print(table)
+    console.print(
+        "  [dim]② client-side: BM25 runs locally, schemas injected by our code.\n"
+        "  ③ server-side: schemas sent with defer_loading=True, Anthropic API runs BM25.[/dim]"
+    )
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

@@ -486,3 +486,125 @@ class DeferredAgent:
                 break
 
         return result
+
+
+# ── NativeToolSearchAgent ─────────────────────────────────────────────────────
+
+
+class NativeToolSearchAgent:
+    """
+    Agent using Anthropic's server-side tool search (defer_loading=True).
+
+    All 42 deferred tools are sent to the API marked with defer_loading=True.
+    Their schemas are NOT included in the context window until Claude explicitly
+    searches for them — the server runs BM25 search and injects matched schemas
+    automatically before the next turn.
+
+    Contrast with DeferredAgent (client-side):
+      DeferredAgent       — we run BM25, we inject schemas, we control loaded_tools
+      NativeToolSearchAgent — Anthropic API manages search + schema injection
+
+    API requirements:
+      • Tool definitions accept  defer_loading=True  (deferred tools)
+      • {"type":"tool_search_tool_bm25_20251119","name":"tool_search_bm25"} triggers server BM25
+      • Requires an Anthropic API tier that supports the tool_search feature.
+        If the feature is unavailable the API will raise a validation error — run
+        with DeferredAgent as a fallback.
+    """
+
+    MODEL = "claude-sonnet-4-6"
+
+    def __init__(self) -> None:
+        self._client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY", ""))
+
+        # Hot tools: always included in the context window
+        self._hot_api_tools = [_to_api_tool(t) for t in HOT_TOOLS]
+
+        # Deferred tools: schemas registered with the API but excluded from context
+        # until the server's BM25 matches them via a tool_search call.
+        self._deferred_api_tools = [
+            {**_to_api_tool(t), "defer_loading": True}
+            for t in DEFERRED_TOOLS
+        ]
+
+        # Native tool_search capability — versioned server tool, no schema needed.
+        self._tool_search_cap: dict = {
+            "type": "tool_search_tool_bm25_20251119",
+            "name": "tool_search_bm25",
+        }
+
+    def run(self, user_message: str) -> AgentResult:
+        result = AgentResult()
+        messages: list[dict] = [{"role": "user", "content": user_message}]
+
+        # All tools sent upfront; server excludes deferred schemas from context
+        # and only injects them when matched by tool_search.
+        all_tools = (
+            self._hot_api_tools
+            + self._deferred_api_tools
+            + [self._tool_search_cap]
+        )
+
+        while True:
+            resp = self._client.messages.create(
+                model=self.MODEL,
+                max_tokens=1024,
+                tools=all_tools,
+                messages=messages,
+            )
+            result.input_tokens += resp.usage.input_tokens
+            result.output_tokens += resp.usage.output_tokens
+            result.turns += 1
+
+            if resp.stop_reason == "end_turn":
+                for block in resp.content:
+                    if hasattr(block, "text"):
+                        result.final_text = block.text
+                break
+
+            if resp.stop_reason in ("tool_use", "server_tool_use"):
+                tool_results = []
+
+                for block in resp.content:
+                    if block.type == "server_tool_use":
+                        # Server initiated a BM25 search — record the query.
+                        # Do NOT send a tool_result; the server handles everything.
+                        query = getattr(block, "input", {}).get("query", "")
+                        result.search_calls.append({
+                            "query": query,
+                            "found": [],        # populated by tool_search_tool_result
+                            "newly_loaded": [],
+                            "server_managed": True,
+                        })
+
+                    elif block.type == "tool_search_tool_result":
+                        # Server returned its search results.
+                        # Shape: block.content.tool_references[].tool_name
+                        if result.search_calls:
+                            content = getattr(block, "content", None)
+                            refs = getattr(content, "tool_references", [])
+                            found_names = [
+                                getattr(ref, "tool_name", "")
+                                for ref in refs
+                                if getattr(ref, "tool_name", "")
+                            ]
+                            result.search_calls[-1]["found"] = found_names
+
+                    elif block.type == "tool_use":
+                        sim = _simulate(block.name, block.input)
+                        result.tools_called.append(block.name)
+                        tool_results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": block.id,
+                                "content": json.dumps(sim),
+                            }
+                        )
+
+                messages.append({"role": "assistant", "content": resp.content})
+                if tool_results:
+                    messages.append({"role": "user", "content": tool_results})
+            else:
+                break
+
+        return result
